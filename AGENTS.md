@@ -68,6 +68,8 @@ agent follows. Run every step on the node itself, as root (`sudo`).
    - **gr8:** only gr8 `main` from kindlingai/gr8 #614 on reads atticd's key file; no gr8 release or published gr8
      image has it yet. Set `GR8_DISPRAM=1 DISPRAM_SOCKET=/run/spark-attic/attic.sock
      DISPRAM_KEY_FILE=/etc/spark-attic/key`. README.md, "gr8", has the details.
+   - **tessera:** v0.4.5 and later. Pass `--attic` to `tesserax serve` (or set `TESSERA_ATTIC=1`); it reads the
+     default socket and key file. README.md, "tessera", has the details.
    - **Your own CUDA program:** `spark_attic.borrow()` (in `python/spark_attic`) maps memory into the calling
      process only. Another process cannot hand that memory to a running server.
 

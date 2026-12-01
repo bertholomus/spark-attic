@@ -75,7 +75,7 @@ Clients speak one small protocol over a Unix socket (`/run/spark-attic/attic.soc
 `/etc/spark-attic/key`). A keyless status file, `/run/spark-attic/status.json`, tells dashboards what is lent
 ([STATUS-FILE.md](STATUS-FILE.md)).
 
-A second mode, **list**, lends the region's physical pages directly. It is not released in 0.1.8: it has never
+A second mode, **list**, lends the region's physical pages directly. It is not released in 0.1.9: it has never
 passed a node check (on 580.178.04 RM uses part of the region, so the check refuses list mode there), and atticd
 will not run in it until a driver validates it.
 
@@ -98,6 +98,7 @@ refuses) turn the placement off with one log line instead: nothing was promised 
 fail loudly about. |
 | Python | 3.9 or later, no dependencies (ctypes on `libcuda`); `torch` only for `.tensor()`. |
 | gr8 | gr8 `main` from commit `4c825327` (kindlingai/gr8 #614) on, which reads atticd's key file. Not in a gr8 release or a published gr8 image yet. Measured with atticd on two DGX Sparks (GB10) on 2026-11-25: see "gr8" below. |
+| tessera | tessera releases from v0.4.5 on (kindlingai/tessera #714), with `--attic` or `TESSERA_ATTIC=1`. Checked against v0.4.17, the newest release on 2026-11-30. Measured on a DGX Spark (GB10) on 2026-11-26: see "tessera" below. |
 
 Where a plugin does not know the layout, it stays off and the engine runs exactly as without it, with one log line.
 
@@ -183,7 +184,7 @@ One command on the node, as root (INSTALL.md has the details, and the manual pat
 you, point the agent at [AGENTS.md](AGENTS.md): it has the install procedure and the rules an agent follows.
 
 ```
-curl -fsSL https://github.com/bertholomus/spark-attic/releases/download/v0.1.8/install.sh | sudo bash
+curl -fsSL https://github.com/bertholomus/spark-attic/releases/download/v0.1.9/install.sh | sudo bash
 ```
 
 The installer checks the node first (aarch64 GB10, root, systemd, the driver, a shim for that
@@ -297,6 +298,63 @@ The [GLM-5.3 recipe for four DGX Sparks](https://github.com/bertholomus/glm-5.3-
 spark-attic through its own attic build of gr8, a different client with its own settings (`GR8_ATTIC_SOCK`,
 `GR8_ATTIC_KEY_FILE`), not #614's. Its README reports the KV pool with attic on vs off at the same settings (bit275,
 2026-11-11): 864,256 vs 765,952 tokens at CONC 1, 617,984 vs 544,256 at CONC 8.
+
+## tessera
+
+[tessera](https://github.com/kindlingai/tessera), KindlingAI's Rust inference engine, has its own atticd client
+(kindlingai/tessera #714). With `--attic` on `tesserax serve`, `tessera-serve` or `tesserax size`, or with
+`TESSERA_ATTIC=1`, it borrows the free 2 MiB slices of the display carveout into the model's KV cache arena over
+CUDA VMM, and maps the rest of the arena as ordinary device memory in the same address range. Weights stay in
+ordinary device memory. It fails open: when atticd is absent, the key file is missing or invalid, CUDA VMM is not
+available, or atticd refuses the lend, tessera logs one line (`tessera: attic: ...; using ordinary device memory`)
+and runs on ordinary device memory. Unset or `TESSERA_ATTIC=0`, tessera touches neither the socket nor the key file.
+
+```
+tesserax --model <dir> serve --attic ...
+TESSERA_ATTIC=1 tesserax --model <dir> serve ...
+```
+
+| Setting | Meaning |
+|---|---|
+| `--attic` | On `tesserax serve`, `tessera-serve` and `tesserax size`: borrow from `/run/spark-attic/attic.sock` with `/etc/spark-attic/key` (or `SPARK_ATTIC_SOCK` / `SPARK_ATTIC_KEY_FILE` when set). |
+| `TESSERA_ATTIC` | `1`, `on` or `true` borrows from `/run/spark-attic/attic.sock` (or `SPARK_ATTIC_SOCK`); `0`, `off` or `false` (the default) does not borrow; any other value is the socket path. |
+| `TESSERA_ATTIC_KEY_FILE` | The key file (surrounding whitespace trimmed, read at most 4 KiB). Falls back to `SPARK_ATTIC_KEY_FILE`, then `/etc/spark-attic/key`. |
+
+The slices stay lent while the KV arena lives. When the engine stops, drops or swaps a model, tessera synchronizes,
+unmaps the span and closes its atticd connection, so atticd takes the slices back at once. `tesserax size --attic`
+asks atticd what it can lend and counts it toward the KV headroom. Each rank of a multi-Spark run borrows its own
+Spark's carveout; a rank whose atticd is missing runs on ordinary device memory. In a container, mount
+`/run/spark-attic` and the key file, as for vLLM above (INSTALL.md, section 6).
+
+**Which tessera.** #714 merged into tessera `main` on 2026-11-26 (Pacific time; commit `4bb35109`). The first
+release with it is v0.4.5; older releases have no `--attic`.
+
+**What was tested.** tessera's host tests run an in-process stand-in lender: the disabled path, a partial carveout
+with a device tail, per-segment access fallback, one retry after a refusal, wrong-key and missing-socket fail-open,
+and the reclaim on free. Before the merge, the client ran against this repo's atticd with the no-GPU fake RM shim and
+fake `libcuda`: `lent_mib` went 0 -> 62 -> 0 and `clients` 0 -> 1 -> 0 across an 80 MiB arena (62 MiB carveout +
+18 MiB tail), reads and writes matched at both edges of the carveout and the tail, and a wrong key failed open with
+one log line. On 2026-11-30 the client in tessera v0.4.17 passed the same check against this release's atticd: 62 MiB lent and back, both edges matched, and a wrong key failed open.
+
+**Measured on GB10.** On 2026-11-26, one DGX Spark (GB10, stock DGX OS, driver 580.178.04, atticd 0.1.7 in heap
+mode, 2,044 MiB lendable) served Qwen3-0.6B (BF16) with `--max-model-len 4096 --slots 4` on the #714 branch
+(`bb80119e`). The 3,584 MiB KV arena took the 2,044 MiB carveout plus a 1,540 MiB device tail in one VMM span.
+Four boots, off / attic / attic / off:
+
+| Per boot | `--attic` off (2 boots) | `--attic` on (2 boots) |
+|---|---|---|
+| atticd while serving | lent 0 MiB, 0 clients | lent 2,044 MiB, 1 client; 0 MiB and 0 clients after stop |
+| MemAvailable at ready / after load | 115,043 / 114,980 MiB | 117,128 / 117,175 MiB (+2,085 / +2,195 MiB) |
+| `tesserax size --boot` peak host use | 5,276 MiB at 16,384 KV tokens | 3,072 MiB (-2,204 MiB); 4,909 MiB at 25,600 KV tokens (+56 % KV) |
+| Greedy replies (8 fixed prompts) | baseline | 8/8 byte-identical on all 4 boots |
+| Decode, 1 stream (tok/s, median of 3) | 167.81 | 168.61 (+0.5 %) |
+| Decode, 4 streams (tok/s, mean of 2) | 553.36 | 555.94 (+0.5 %) |
+
+On the same Spark, a missing socket and a wrong key each logged one fail-open line, left atticd at `lent_mib: 0` and
+finished on ordinary device memory.
+
+**Credits.** tessera is the KindlingAI team's engine: Matt Mastracci (@mmastrac), Chuck (@ck2084) and Steve
+(@coffeedev).
 
 ## Driver updates
 
