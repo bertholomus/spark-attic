@@ -377,7 +377,8 @@ Point them at atticd's socket and key. gr8's client is one (see "gr8" above).
 ## Security
 
 - atticd runs as root (it asks the driver for the carveout). Its socket is 0660 (`--socket-group` for non-root
-  clients) and every request needs the key.
+  clients; `install.sh --socket-group NAME` writes the drop-in and opens the key to that group) and every request
+  needs the key.
 - The status file has no key and no physical address. Reading it never lets anyone borrow.
 - A slice goes to one client at a time and comes back only when RM has it back.
 - A lent slice arrives with whatever its previous holder left in it: atticd does not clear it (the RM shim

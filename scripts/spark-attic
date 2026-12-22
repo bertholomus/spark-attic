@@ -509,6 +509,7 @@ def cmd_uninstall(style, root="", purge=False, yes=False):
 
     targets = [
         p(root, "etc", "systemd", "system", "attic.service"),
+        p(root, "etc", "systemd", "system", "attic.service.d", "socket-group.conf"),
         p(root, "usr", "local", "sbin", "atticd"),
         p(root, "usr", "local", "sbin", "attic-check"),
         p(root, "usr", "local", "bin", NAME),
@@ -540,6 +541,9 @@ def cmd_uninstall(style, root="", purge=False, yes=False):
             steps.fail("remove", "could not remove %s" % t)
             return 1
         log("removed %s" % t)
+    d = p(root, "etc", "systemd", "system", "attic.service.d")
+    if os.path.isdir(d) and not os.listdir(d):
+        os.rmdir(d)
     steps.done("removed", "%d target%s" % (len(present), "" if len(present) == 1 else "s"))
     steps.start("reloading systemd")
     run(["systemctl", "daemon-reload"])

@@ -422,6 +422,66 @@ rc=$?
 ok $? "--with-sysctl: exit 0, the drop-in and the version record are there (rc $rc)"
 unset_environ
 
+# ---------------------------------------------------------------- 3e. --socket-group
+# The non-root path: a drop-in starts atticd with --socket-group NAME (the socket is 0660
+# root:NAME) and the key becomes 0640 root:NAME. The drop-in survives upgrades; the flag is
+# opt-in and the default leaves both alone.
+echo "test_install: --socket-group writes the drop-in and opens the key to the group"
+SG=$(id -Gn | tr ' ' '\n' | grep -vx "$(id -gn)" | head -n1)
+[ -n "$SG" ] || SG=$(id -gn)
+RSG=$T/sockgrp; mknode "$RSG"; instenv "$RSG"
+bash "$A/install.sh" --from "$A" --root "$RSG" --socket-group "$SG" >"$RSG/out" 2>&1
+rc=$?
+[ $rc = 0 ] || { sed -n 1,30p "$RSG/out"; }
+[ $rc = 0 ] && [ -f "$RSG/etc/systemd/system/attic.service.d/socket-group.conf" ] &&
+  grep -qx 'ExecStart=' "$RSG/etc/systemd/system/attic.service.d/socket-group.conf" &&
+  grep -q -- "--socket-group $SG" "$RSG/etc/systemd/system/attic.service.d/socket-group.conf" &&
+  [ "$(stat -c %a "$RSG/etc/spark-attic/key")" = 640 ] &&
+  [ "$(stat -c %G "$RSG/etc/spark-attic/key")" = "$SG" ]
+ok $? "--socket-group: exit 0, the drop-in names the group, the key is 0640 group $SG (rc $rc)"
+grep -q "usermod -aG $SG" "$RSG/out"
+ok $? "--socket-group: the next step names usermod -aG $SG"
+: >"$RSG/.systemctl-log"
+bash "$A/install.sh" --from "$A" --root "$RSG" --socket-group "$SG" >"$RSG/out2" 2>&1
+rc=$?
+[ $rc = 0 ] && grep -q "already installed: nothing to do" "$RSG/out2" &&
+  ! grep -qE "stop|start|enable" "$RSG/.systemctl-log"
+ok $? "--socket-group again: nothing to do, the service untouched (rc $rc)"
+unset_environ
+
+echo "test_install: --socket-group with an unknown group is refused"
+RSGB=$T/sockgrp-bad; mknode "$RSGB"; instenv "$RSGB"
+bash "$A/install.sh" --check --from "$A" --root "$RSGB" --socket-group no-such-group-xyz >"$RSGB/out" 2>&1
+rc=$?
+[ $rc = 1 ] && grep -q "the group no-such-group-xyz does not exist" "$RSGB/out" &&
+  [ ! -e "$RSGB/usr/local/sbin/atticd" ]
+ok $? "--socket-group with an unknown group: exit 1, the sentence, nothing installed (rc $rc)"
+unset_environ
+
+echo "test_install: --socket-group rollback removes the drop-in and restores the key"
+RSGR=$T/sockgrp-roll; mknode "$RSGR"; instenv "$RSGR"
+printf 'alloc\nopen\n' >"$RSGR/fail-calls"
+ATTIC_FAKE_FAIL_FILE="$RSGR/fail-calls" bash "$A/install.sh" --from "$A" --root "$RSGR" --socket-group "$SG" >"$RSGR/out" 2>&1
+rc=$?
+[ $rc = 1 ] && grep -q "rolled back" "$RSGR/out" &&
+  [ ! -e "$RSGR/etc/systemd/system/attic.service.d" ] &&
+  [ ! -e "$RSGR/etc/spark-attic/key" ]
+ok $? "--socket-group rollback: the drop-in and the key are gone (rc $rc)"
+unset_environ
+
+echo "test_install: --socket-group rollback restores the key's mode"
+RSGK=$T/sockgrp-key; mknode "$RSGK"; instenv "$RSGK"
+bash "$A/install.sh" --from "$A" --root "$RSGK" >/dev/null 2>&1
+[ "$(stat -c %a "$RSGK/etc/spark-attic/key")" = 600 ]
+ok $? "the first install leaves the key 0600"
+printf 'alloc\nopen\n' >"$RSGK/fail-calls"
+ATTIC_FAKE_FAIL_FILE="$RSGK/fail-calls" bash "$A/install.sh" --from "$A" --root "$RSGK" --socket-group "$SG" >"$RSGK/out" 2>&1
+rc=$?
+[ $rc = 1 ] && [ ! -e "$RSGK/etc/systemd/system/attic.service.d/socket-group.conf" ] &&
+  [ "$(stat -c %a "$RSGK/etc/spark-attic/key")" = 600 ]
+ok $? "--socket-group rollback: the key is back to 0600 (rc $rc)"
+unset_environ
+
 # ---------------------------------------------------------------- 4. idempotent re-run
 echo "test_install: the idempotent re-run"
 instenv "$R"
@@ -625,6 +685,15 @@ ok $? "no unit, socket, binary, artifact or sysctl file is left"
 ok $? "the key and the logs stay"
 grep -q "disable --now attic.service" "$R/.systemctl-log" && grep -q "daemon-reload" "$R/.systemctl-log"
 ok $? "the unit was disabled and stopped, and systemd reloaded"
+unset_environ
+
+echo "test_install: uninstall removes the socket-group drop-in"
+RSGU=$T/sockgrp-uninst; mknode "$RSGU"; instenv "$RSGU"
+bash "$A/install.sh" --from "$A" --root "$RSGU" --socket-group "$SG" >/dev/null 2>&1
+"$RSGU/usr/local/bin/spark-attic" uninstall --yes --root "$RSGU" >/dev/null 2>&1
+[ ! -e "$RSGU/etc/systemd/system/attic.service.d/socket-group.conf" ] &&
+  [ ! -e "$RSGU/etc/systemd/system/attic.service.d" ]
+ok $? "uninstall: the socket-group drop-in and its directory are gone"
 unset_environ
 
 echo "test_install: uninstall --purge"
