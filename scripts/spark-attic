@@ -22,6 +22,7 @@ get plain text. The header art is the Bertholomus wordmark read from share/heade
 plain text line, so the CLI works from a tree exported without them.
 """
 import argparse
+import grp
 import json
 import os
 import re
@@ -421,8 +422,26 @@ def cmd_doctor(style, root="", as_json=False):
 
     key = p(root, "etc", "spark-attic", "key")
     if os.path.isfile(key):
-        mode = oct(os.stat(key).st_mode & 0o777)
-        row("key", mode == "0o600", "the key file is root-only (%s)" % mode, "chmod 600 %s" % key)
+        st = os.stat(key)
+        mode = oct(st.st_mode & 0o777)
+        dropin = p(root, "etc", "systemd", "system", "attic.service.d", "socket-group.conf")
+        sgroup = None
+        if os.path.isfile(dropin):
+            with open(dropin, encoding="utf-8") as f:
+                m = re.search(r"--socket-group[= ](\S+)", f.read())
+            sgroup = m.group(1) if m else None
+        if sgroup:
+            try:
+                gname = grp.getgrgid(st.st_gid).gr_name
+            except KeyError:
+                gname = str(st.st_gid)
+            ok = mode == "0o640" and gname == sgroup
+            row("key", ok,
+                "the key file is root-only, group %s can read it (%s root:%s)" % (sgroup, mode, gname)
+                if ok else "the key file is %s root:%s, the socket-group drop-in names %s" % (mode, gname, sgroup),
+                "chgrp %s %s && chmod 640 %s" % (sgroup, key, key))
+        else:
+            row("key", mode == "0o600", "the key file is root-only (%s)" % mode, "chmod 600 %s" % key)
     else:
         row("key", False, "no key file at %s" % key,
             "re-run install.sh: it creates one when none exists (it never overwrites a key)")
