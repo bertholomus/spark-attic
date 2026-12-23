@@ -181,6 +181,28 @@ def main():
           any(c["id"] == "key" and c["state"] == "pass" for c in doc["checks"]),
           "doctor --json: problems and per-check records")
 
+    # ---- doctor: the socket-group drop-in opens the key to its group (0640 root:GROUP)
+    import grp
+    gname = grp.getgrgid(os.getgid()).gr_name
+    dropin_dir = os.path.join(root, "etc", "systemd", "system", "attic.service.d")
+    os.makedirs(dropin_dir, exist_ok=True)
+    with open(os.path.join(dropin_dir, "socket-group.conf"), "w") as f:
+        f.write("[Service]\nExecStart=\nExecStart=/usr/local/sbin/atticd --socket-group %s\n" % gname)
+    keyp = os.path.join(root, "etc", "spark-attic", "key")
+    os.chmod(keyp, 0o640)
+    os.chown(keyp, -1, os.getgid())
+    r = run(["doctor", "--json"], env=env, root=root)
+    tail = "\n".join(r.stdout.splitlines()[r.stdout.splitlines().index("{"):])
+    doc = json.loads(tail)
+    check(any(c["id"] == "key" and c["state"] == "pass" for c in doc["checks"]),
+          "doctor: the socket-group drop-in accepts the key 0640 root:%s" % gname)
+    os.chmod(keyp, 0o600)
+    r = run(["doctor", "--json"], env=env, root=root)
+    tail = "\n".join(r.stdout.splitlines()[r.stdout.splitlines().index("{"):])
+    doc = json.loads(tail)
+    check(any(c["id"] == "key" and c["state"] == "fail" for c in doc["checks"]),
+          "doctor: the drop-in with a 0600 key is a problem (the group cannot read it)")
+
     # ---- doctor without install.sh
     r = run(["doctor"], env={"ATTIC_INSTALL": os.path.join(t, "absent"), "ATTIC_COLOR": "never"},
             root=root)

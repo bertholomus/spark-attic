@@ -19,6 +19,8 @@
 #   --url BASE         where releases live (default the bertholomus release bucket below)
 #   --with-sysctl      install the optional vm.min_free_kbytes drop-in (the default leaves it out)
 #   --no-sysctl        accepted and ignored: no drop-in is the default
+#   --socket-group NAME  let members of group NAME connect: a drop-in starts atticd with
+#                      --socket-group NAME and the key becomes 0640 root:NAME (default: neither)
 #   --root DIR         install under DIR instead of / (the host tests)
 #   --plain            no colour and no header art
 #   ATTIC_VERSION_FILE, ATTIC_OTHER_SOCKETS, ATTIC_PROBE_ARGS, ATTIC_MODES, ATTIC_COLOR:
@@ -32,13 +34,14 @@ VERSION=${INSTALL_VERSION:-0.1.9}   # build-release.sh stamps the release versio
 URL_BASE=${ATTIC_URL_BASE:-https://github.com/bertholomus/spark-attic/releases/download}
 SYSCTL_NAME=99-spark-attic-minfree.conf
 CHECK=0; JSON=0; PLAIN=0; WITH_SYSCTL=0; NO_SYSCTL=0; DEMO=0; FAIL_STEP=""
+SOCKET_GROUP=""
 FROM=""; WANT_VERSION=""; ROOT=""; ART=""
 ESC=$'\033'
 
 say() { printf 'install.sh: %s\n' "$*" >&2; }
 die_usage() {
   if [ -r "$0" ]; then
-    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' >&2
   else
     # piped (curl | bash) there is no file behind $0: the same lines, kept in step with the header above
     cat >&2 <<'USAGE'
@@ -62,6 +65,8 @@ write rolls back what this run changed and says what it rolled back. Every step 
   --url BASE         where releases live (default the bertholomus release bucket below)
   --with-sysctl      install the optional vm.min_free_kbytes drop-in (the default leaves it out)
   --no-sysctl        accepted and ignored: no drop-in is the default
+  --socket-group NAME  let members of group NAME connect: a drop-in starts atticd with
+                     --socket-group NAME and the key becomes 0640 root:NAME (default: neither)
   --root DIR         install under DIR instead of / (the host tests)
 USAGE
   fi
@@ -260,6 +265,15 @@ preflight_run() {
     pre_record root fail "install.sh must run as root (atticd needs root for the driver)" \
       "re-run with sudo, or curl -fsSL <url>/install.sh | sudo bash"
     problems=$((problems + 1))
+  fi
+  if [ -n "$SOCKET_GROUP" ]; then
+    if getent group "$SOCKET_GROUP" >/dev/null 2>&1; then
+      pre_record socketgroup pass "the group $SOCKET_GROUP exists"
+    else
+      pre_record socketgroup fail "the group $SOCKET_GROUP does not exist on this node" \
+        "create it (groupadd $SOCKET_GROUP) or pick an existing group"
+      problems=$((problems + 1))
+    fi
   fi
   # attic-check and the daemon link the driver's libcuda.so.1: name it when it is missing, instead of
   # the modes failing one by one ("failed on every mode" says nothing). The host test's fake node
@@ -463,6 +477,7 @@ jrnl() { printf '%s\n' "$*" >>"$BK/journal"; }
 BACKUP_TARGETS="/usr/local/sbin/atticd /usr/local/sbin/attic-check /usr/local/bin/$NAME
 /usr/local/share/$NAME
 /etc/systemd/system/attic.service
+/etc/systemd/system/attic.service.d
 /var/lib/attic
 /etc/sysctl.d/$SYSCTL_NAME"
 
@@ -490,6 +505,9 @@ backup_all() { # snapshot what exists now; the journal drives the rollback
     fi
   done
   [ -e "$ROOT/etc/spark-attic/key" ] && jrnl "key kept" || jrnl "key absent"
+  if [ -e "$ROOT/etc/spark-attic/key" ]; then
+    jrnl "keyperm $(stat -c '%g %a' "$ROOT/etc/spark-attic/key")"
+  fi
   return 0
 }
 
@@ -497,7 +515,7 @@ rollback() { # undo, in reverse, what this run changed; say what it undid
   [ -n "${ROLLED_BACK:-}" ] && return 0   # a signal during the rollback itself must not undo twice
   ROLLED_BACK=1
   say "rolling back what this run changed"
-  local was="" line path backup
+  local was="" line path backup kg km
   [ -f "$BK/journal" ] && was=$(sed -n 's/^state //p' "$BK/journal" | head -n1)
   if [ -f "$BK/journal" ]; then
     awk '{lines[NR] = $0} END { for (i = NR; i >= 1; i--) print lines[i] }' "$BK/journal" |
@@ -515,6 +533,13 @@ rollback() { # undo, in reverse, what this run changed; say what it undid
         key\ absent)
           if [ -e "$ROOT/etc/spark-attic/key" ]; then
             rm -f "$ROOT/etc/spark-attic/key"; echo "  removed the key this run created"
+          fi ;;
+        keyperm\ *)
+          kg=${line#keyperm }; km=${kg#* }; kg=${kg%% *}
+          if [ -e "$ROOT/etc/spark-attic/key" ]; then
+            chgrp "$kg" "$ROOT/etc/spark-attic/key" 2>/dev/null
+            chmod "$km" "$ROOT/etc/spark-attic/key" 2>/dev/null
+            echo "  restored the key's group and mode"
           fi ;;
       esac
     done
@@ -545,8 +570,16 @@ failed_reports() { # $1 = driver: copy the candidate reports where the rollback 
   printf '%s' "$dst"
 }
 
+socket_group_dropin() { # $1 = unit file: the drop-in --socket-group writes (stdout)
+  local exec_line
+  exec_line=$(sed -n 's/^ExecStart=//p' "$1" | head -n1)
+  [ -n "$exec_line" ] || return 1
+  printf '# written by install.sh --socket-group %s\n[Service]\nExecStart=\nExecStart=%s --socket-group %s\n' \
+    "$SOCKET_GROUP" "$exec_line" "$SOCKET_GROUP"
+}
+
 install_files() {
-  local R="$ROOT" d f
+  local R="$ROOT" d f what
   step_start "installing the files"
   for d in usr/local/sbin usr/local/bin "/usr/local/share/$NAME/scripts" etc/systemd/system \
            etc/sysctl.d var/lib/attic etc/spark-attic; do
@@ -576,30 +609,39 @@ install_files() {
   rm -rf "$R/usr/local/share/$NAME/python"
   cp -a "$ART/python" "$R/usr/local/share/$NAME/python" || return 1
   install -m 644 "$ART/systemd/attic.service" "$R/etc/systemd/system/attic.service" || return 1
+  if [ -n "$SOCKET_GROUP" ]; then
+    mkdir -p "$R/etc/systemd/system/attic.service.d" || return 1
+    socket_group_dropin "$ART/systemd/attic.service" >"$R/etc/systemd/system/attic.service.d/socket-group.conf" || return 1
+  fi
   if [ "$WITH_SYSCTL" = 1 ]; then
     install -m 644 "$ART/sysctl/$SYSCTL_NAME" "$R/etc/sysctl.d/$SYSCTL_NAME" || return 1
   fi
   install -m 644 "$ART/VERSION" "$R/var/lib/attic/version" || return 1
-  if [ "$WITH_SYSCTL" = 1 ]; then
-    step_done "installed" "binaries, share files, python, the unit, the sysctl drop-in"
-  else
-    step_done "installed" "binaries, share files, python, the unit"
-  fi
+  what="binaries, share files, python, the unit"
+  [ "$WITH_SYSCTL" = 1 ] && what="$what, the sysctl drop-in"
+  [ -n "$SOCKET_GROUP" ] && what="$what, the socket-group drop-in"
+  step_done "installed" "$what"
   log "files installed from $ART"
   return 0
 }
 
 ensure_key() {
-  if [ -e "$ROOT/etc/spark-attic/key" ]; then
+  local k="$ROOT/etc/spark-attic/key"
+  if [ -e "$k" ]; then
     step_done "key" "the existing key is kept"
     log "the existing key is kept"
-    return 0
+  else
+    (umask 077; od -An -N12 -tx1 /dev/urandom | tr -d ' \n' | sed 's/^/attic_/' >"$k") || return 1
+    chmod 600 "$k"
+    step_done "key" "created, root-only (0600)"
+    log "created a key at $k"
   fi
-  local k="$ROOT/etc/spark-attic/key"
-  (umask 077; od -An -N12 -tx1 /dev/urandom | tr -d ' \n' | sed 's/^/attic_/' >"$k") || return 1
-  chmod 600 "$k"
-  step_done "key" "created, root-only (0600)"
-  log "created a key at $k"
+  if [ -n "$SOCKET_GROUP" ]; then
+    chgrp "$SOCKET_GROUP" "$k" || return 1
+    chmod 0640 "$k" || return 1
+    step_done "key" "readable by group $SOCKET_GROUP (0640)"
+    log "key group $SOCKET_GROUP, mode 0640"
+  fi
   return 0
 }
 
@@ -619,6 +661,9 @@ next_steps() {
   printf '      next: vLLM: put %s on PYTHONPATH, mount /run/spark-attic and the key (INSTALL.md, Engines)\n' "$py"
   printf '      next: SGLang: the same mount and PYTHONPATH (INSTALL.md, Engines)\n'
   printf '      next: TensorFold: TF_CUDA_CARVEOUT_SOURCE=daemon, the atticd socket and key file (INSTALL.md, Engines)\n'
+  if [ -n "$SOCKET_GROUP" ]; then
+    printf '      next: add your user to the group: usermod -aG %s %s\n' "$SOCKET_GROUP" "${SUDO_USER:-<user>}"
+  fi
 }
 
 # ---------------------------------------------------------------- demo mode
@@ -850,6 +895,12 @@ files_identical() { # is what is installed byte-equal to this artifact?
     cmp -s "$t" "$a" || return 1
   done
   diff -r "$ART/python" "$ROOT/usr/local/share/$NAME/python" >/dev/null 2>&1 || return 1
+  if [ -n "$SOCKET_GROUP" ]; then
+    socket_group_dropin "$ART/systemd/attic.service" |
+      cmp -s - "$ROOT/etc/systemd/system/attic.service.d/socket-group.conf" || return 1
+    [ "$(stat -c %a "$ROOT/etc/spark-attic/key" 2>/dev/null)" = 640 ] || return 1
+    [ "$(stat -c %G "$ROOT/etc/spark-attic/key" 2>/dev/null)" = "$SOCKET_GROUP" ] || return 1
+  fi
   return 0
 }
 
@@ -868,6 +919,8 @@ main() {
       --url=*) URL_BASE=${1#--url=} ;;
       --with-sysctl) WITH_SYSCTL=1 ;;
       --no-sysctl) NO_SYSCTL=1 ;;  # the default: accepted, no drop-in
+      --socket-group) shift; SOCKET_GROUP=${1:?--socket-group needs a group name} ;;
+      --socket-group=*) SOCKET_GROUP=${1#--socket-group=}; [ -n "$SOCKET_GROUP" ] || die_usage ;;
       --demo) DEMO=1 ;;
       --fail) shift; FAIL_STEP=${1:?--fail needs a step name: display, driver, lender, validate} ;;
       --root) shift; ROOT=${1:?--root needs a directory} ;;

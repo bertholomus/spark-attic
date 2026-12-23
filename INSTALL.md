@@ -106,6 +106,12 @@ What it does, in order:
   `/usr/local/share/spark-attic`, the Python package beside them, the unit - and the sysctl
   drop-in of section 3 only when you pass `--with-sysctl`.
 - **The key**: created root-only (0600) when none exists; an existing key is never overwritten.
+- **The socket group** (`--socket-group NAME`, opt-in): a drop-in
+  (`/etc/systemd/system/attic.service.d/socket-group.conf`) starts atticd with
+  `--socket-group NAME` (the socket becomes 0660 root:NAME) and the key becomes 0640
+  root:NAME, so a non-root engine on the node can connect. Add your user to the group
+  (`usermod -aG NAME <user>`) and log in again. The drop-in survives upgrades; without the
+  flag the installer leaves it alone.
 - **Validate** the running driver (`attic-validate.sh`), then **enable and start**
   `attic.service` only if that passed.
 - **Report**: the status file read back — the MiB lent and, when ready, one next step each
@@ -138,7 +144,10 @@ systemctl daemon-reload
 
 The unit runs `atticd --socket /run/spark-attic/attic.sock --key-file /etc/spark-attic/key --mode heap`. Edit its
 `ExecStart` for other settings (`atticd --help`): `--socket-group NAME` lets members of a group connect (the socket
-is 0660), `--keep-mib N` keeps the last N MiB unlent.
+is 0660), `--keep-mib N` keeps the last N MiB unlent. The installer rewrites the unit on every install and upgrade:
+put your settings in a drop-in (`/etc/systemd/system/attic.service.d/*.conf`: `ExecStart=` then the new
+`ExecStart=...`), or pass `--socket-group NAME` to install.sh, which writes that drop-in and opens the key to the
+group.
 
 **Optional, for DGX OS on the 64 KiB-page kernel** (`uname -r` ends in `-64k`). There the kernel's rule for
 transparent huge pages sets `vm.min_free_kbytes` to 6,466,368 at boot, a 9,964 MiB reserve that MemAvailable never
@@ -238,7 +247,9 @@ does, put `/opt/spark-attic/python` in front of it.
 The server's log then has a `spark-attic:` line saying what went into the carveout (for `kv`: "KV cache memory ... +
 2044 MiB display carveout"). Set `SPARK_ATTIC_PLACE=off` to compare without it. A container that does not run as root
 needs atticd started with `--socket-group <group>`, `--group-add <gid>` on `docker run`, and the key file readable by
-that group (`chgrp <group> /etc/spark-attic/key; chmod 0640 /etc/spark-attic/key`).
+that group (`chgrp <group> /etc/spark-attic/key; chmod 0640 /etc/spark-attic/key`). On the node,
+`install.sh --socket-group <group>` writes the drop-in and sets the key's group and mode; add the user to the group
+and pass `--group-add` to `docker run`.
 
 On kernels with 64 KiB pages, vLLM 0.24.0's default lazy safetensors load can stall; add
 `--safetensors-load-strategy eager` to `vllm serve`. This is vLLM's, with or without spark-attic.
